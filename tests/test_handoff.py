@@ -48,6 +48,20 @@ class HandoffTest(unittest.TestCase):
         result = self.run_task('claude')
         self.assertEqual(result.returncode, 0)
         self.assertNotIn('switching agents', result.stdout)
+
+    def test_custom_chain_uses_each_cli_in_order(self):
+        for name in ('claude', 'codex', 'agy', 'openclaw'):
+            path = self.bin / name
+            path.write_text('#!/bin/sh\necho "usage limit reached"\nexit 1\n')
+            path.chmod(0o755)
+        path = self.bin / 'hermes'
+        path.write_text('#!/bin/sh\necho "Hermes finished"\n')
+        path.chmod(0o755)
+        result = subprocess.run([sys.executable, str(SCRIPT), '--agents', 'claude,codex,antigravity,openclaw,hermes', '--dir', str(self.project), 'test task'], env=self.env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for name in ('codex', 'antigravity', 'openclaw', 'hermes'):
+            self.assertIn('switching agents to ' + name, result.stdout)
+        self.assertIn('Hermes finished', result.stdout)
         self.cli('claude', [{'type': 'error', 'message': 'authentication failed'}], 1)
         result = self.run_task('claude')
         self.assertEqual(result.returncode, 1)

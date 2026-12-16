@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 
 LIMIT = re.compile(r"(?:usage[_ -]limit|rate[_ -]limit|quota[_ -](?:exceeded|exhausted)|insufficient[_ -]quota|too many requests|hit your limit|limit reached|out of (?:credits|usage)|(?:error|status|http)\s*[:=]?\s*429)", re.I)
 MAX_OUTPUT = 65536
+AGENTS = ('claude', 'codex', 'antigravity', 'openclaw', 'hermes')
 
 
 def error_text(event):
@@ -26,13 +27,19 @@ def error_text(event):
 
 
 def execute(agent, project, prompt, run):
-    cmd = (['claude', '-p', '--output-format', 'stream-json', '--verbose', prompt]
-           if agent == 'claude' else ['codex', 'exec', '--json', '--skip-git-repo-check', prompt])
+    commands = {
+        'claude': ['claude', '-p', '--output-format', 'stream-json', '--verbose', prompt],
+        'codex': ['codex', 'exec', '--json', '--skip-git-repo-check', prompt],
+        'antigravity': ['agy', '-p', prompt],
+        'openclaw': ['openclaw', 'agent', 'exec', '--cwd', str(project), prompt],
+        'hermes': ['hermes', 'chat', '-q', prompt],
+    }
+    cmd = commands[agent]
     print(f'[handoff] Starting {agent} in {project}', flush=True)
     try:
         proc = subprocess.Popen(cmd, cwd=project, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     except FileNotFoundError:
-        print(f'[handoff] {agent} is not on PATH.', file=sys.stderr)
+        print(f'[handoff] Executable {cmd[0]} for {agent} is not on PATH.', file=sys.stderr)
         return 127, False
     tail = ''
     errors = ''
@@ -77,14 +84,15 @@ def execute(agent, project, prompt, run):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--first', choices=['claude', 'codex'], default='claude')
+    p.add_argument('--first', choices=AGENTS, default='claude')
+    p.add_argument('--agents', help='Comma-separated fallback order, for example claude,codex,antigravity')
     p.add_argument('--dir', default='.', help='Project directory')
     p.add_argument('--resume', metavar='RUN_DIR', help='Manually hand off a saved run')
-    p.add_argument('--to', choices=['claude', 'codex'], help='Agent to use with --resume')
+    p.add_argument('--to', choices=AGENTS, help='Agent to use with --resume')
     p.add_argument('task', nargs='?', help='Task for a new run')
     a = p.parse_args()
     if a.resume:
-        if not a.to or a.task:
+        if not a.to or a.task or a.agents:
             p.error('--resume requires --to and no task')
         run = Path(a.resume).expanduser().resolve()
         try:
@@ -109,10 +117,16 @@ def main():
         run = Path(tempfile.mkdtemp(prefix='run-', dir=state))
         (run / 'run.json').write_text(json.dumps({'project': str(project), 'task': task, 'created': datetime.now(timezone.utc).isoformat()}, indent=2), encoding='utf-8')
         (run / 'checkpoint.md').write_text('# Task\n\n' + task + '\n', encoding='utf-8')
-        order = [a.first, 'codex' if a.first == 'claude' else 'claude']
+        if a.agents:
+            order = [name.strip() for name in a.agents.split(',')]
+            if len(order) < 2 or len(set(order)) != len(order) or any(name not in AGENTS for name in order):
+                p.error('--agents requires at least two distinct supported agents')
+        else:
+            order = [a.first, 'codex' if a.first != 'codex' else 'claude']
         continuation = False
     print(f'[handoff] Saved run: {run}', flush=True)
-    print(f'[handoff] Manual handoff: python3 {Path(__file__).resolve()} --resume {run} --to '+('codex' if order[0] == 'claude' else 'claude'), flush=True)
+    suggested = order[1] if len(order) > 1 else ('codex' if order[0] != 'codex' else 'claude')
+    print(f'[handoff] Manual handoff: python3 {Path(__file__).resolve()} --resume {run} --to {suggested}', flush=True)
     for index, agent in enumerate(order):
         if continuation or index:
             prompt = (f'Continue this task: {task}\n\nRead the handoff checkpoint at {run / "checkpoint.md"} '
@@ -123,8 +137,8 @@ def main():
                       f'handoff checkpoint at {run / "checkpoint.md"}: decisions, files changed, checks and next steps. '
                       'Do not put secrets in it. If you cannot write it, continue the task normally.')
         status, detected = execute(agent, project, prompt, run)
-        if index == 0 and len(order) > 1 and detected:
-            print('\n[handoff] Usage limit detected; switching agents.\n', flush=True)
+        if index + 1 < len(order) and detected:
+            print(f'\n[handoff] Usage limit detected; switching agents to {order[index + 1]}.\n', flush=True)
             continue
         if detected:
             print('[handoff] Usage limit detected; no further automatic switch.', file=sys.stderr)
